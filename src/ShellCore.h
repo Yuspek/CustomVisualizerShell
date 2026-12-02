@@ -20,6 +20,7 @@ struct ProcessInfo {
     DWORD dwThreadId = 0;           // Thread Kimliği (TID)
     DWORD exitCode = 0;             // Sürecin çıkış kodu
     bool success = false;           // Süreç başarıyla başlatıldı mı?
+    std::string processName;        // Çalıştırılan süreç/komut adı (örn. stress, ping.exe)
     std::string stdOutput;          // Win32 Anonymous Pipe ile yakalanan ana çıktı (STDOUT)
     std::string stdError;           // Win32 Anonymous Pipe ile yakalanan hata çıktısı (STDERR)
 };
@@ -59,6 +60,11 @@ public:
     using JobCommandCallback = std::function<bool(const std::vector<std::string>&)>;
     void setJobCommandHook(JobCommandCallback callback);
 
+    // Canlı süreç bağlama (attach <PID|isim>) ve ayırma (detach) callback'leri
+    using AttachProcessCallback = std::function<void(HANDLE hProcess, DWORD pid, const std::string& name)>;
+    using DetachProcessCallback = std::function<void()>;
+    void setAttachProcessHook(AttachProcessCallback attachCb, DetachProcessCallback detachCb);
+
     // Harici süreçlerin askıda (CREATE_SUSPENDED) başlatılıp başlatılmayacağını ayarlar
     void setStartSuspended(bool suspended);
 
@@ -78,12 +84,22 @@ public:
     // Oturum denetim ve sistem özet raporunu dosyaya kaydeder (report / export)
     bool exportReport(const std::string& filename = "specter_report.txt") const;
 
+    // Rapor dosyasına Sandbox / Profiler özet bilgilerini eklemek için sağlayıcı callback
+    using ReportExtraProvider = std::function<std::string()>;
+    void setReportExtraProvider(ReportExtraProvider provider);
+
+    // Harici süreç çıktısının (UTF-8 veya OEM) bozulmadan UTF-8'e çevrilmesi
+    static std::string normalizeOutputToUtf8(const std::string& rawStr);
+
 private:
     bool m_running;                         // REPL döngüsü çalışıyor mu?
     std::atomic<HANDLE> m_hCurrentProcess{NULL}; // Çalışan alt sürecin handle'ı (Ctrl+C için)
     ProcessCreatedCallback m_onProcessCreated; // Süreç oluşturma tetikleyicisi
 
     JobCommandCallback m_onJobCommand;      // Sandbox komut tetikleyicisi
+    AttachProcessCallback m_onAttachProcess; // attach <PID|isim> tetikleyicisi
+    DetachProcessCallback m_onDetachProcess; // detach tetikleyicisi
+    ReportExtraProvider m_reportExtraProvider; // Rapor için ek Sandbox/sistem bilgisi sağlayıcısı
     std::atomic<bool> m_startSuspended;     // Süreç askıda başlatılsın mı? (GUI thread'i de yazar)
     HANDLE m_hConsole;                      // Konsol pencere handle'ı
     std::vector<std::string> m_history;     // Komut geçmişi listesi
@@ -103,11 +119,17 @@ private:
     // Sistem donanım ve bellek özetini gösterir (sysinfo)
     void printSysInfo() const;
 
-    // Çalışan süreçleri ve PID'leri listeler (ps)
-    void printProcessList() const;
+    // Çalışan süreçleri ve PID'leri listeler (ps [filtre])
+    void printProcessList(const std::string& filter = "") const;
 
     // Belirtilen PID'li süreci sonlandırır (kill)
     void killProcessByPID(DWORD pid) const;
+
+    // Çalışan bir Windows sürecine (PID veya isim ile) canlı izleme için bağlanır (attach)
+    void attachToProcess(const std::string& target) const;
+
+    // Canlı izlenen süreçten ayrılır (detach)
+    void detachFromProcess() const;
 
     // Komut geçmişini listeler (history)
     void printHistory() const;

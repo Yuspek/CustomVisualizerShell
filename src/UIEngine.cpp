@@ -17,7 +17,34 @@
 namespace SpecTer {
 
 #define IDC_BTN_THEME          1004
+#define IDI_SPECTER_ICON       101
 #define WM_APP_THEME_CHANGED   (WM_APP + 41)
+#define WM_APP_TERM_FLUSH      (WM_APP + 42)
+#define WM_APP_SYNC_SANDBOX    (WM_APP + 43)
+
+// Windows 10/11 DWM Koyu & Tema Uyumlu Başlık Çubuğu (Title Bar) Yardımıcısı
+static void ApplyThemedTitleBar(HWND hWnd, COLORREF captionBg, COLORREF textCol, COLORREF borderCol) {
+    if (!hWnd || !IsWindow(hWnd)) return;
+    HMODULE hDwm = LoadLibraryA("dwmapi.dll");
+    if (!hDwm) return;
+    using PfnDwmSetWindowAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    auto pSetAttr = reinterpret_cast<PfnDwmSetWindowAttribute>(
+        GetProcAddress(hDwm, "DwmSetWindowAttribute"));
+    if (pSetAttr) {
+        BOOL darkMode = TRUE;
+        // Windows 10 (1903+) & Windows 11 Immersive Dark Mode
+        pSetAttr(hWnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &darkMode, sizeof(darkMode));
+        pSetAttr(hWnd, 19 /* legacy dark mode attr */, &darkMode, sizeof(darkMode));
+        // Windows 11 özel başlık rengi, yazı rengi ve pencere kenarlığı
+        COLORREF cap = captionBg;
+        COLORREF txt = textCol;
+        COLORREF brd = borderCol;
+        pSetAttr(hWnd, 35 /* DWMWA_CAPTION_COLOR */, &cap, sizeof(cap));
+        pSetAttr(hWnd, 36 /* DWMWA_TEXT_COLOR */, &txt, sizeof(txt));
+        pSetAttr(hWnd, 34 /* DWMWA_BORDER_COLOR */, &brd, sizeof(brd));
+    }
+    FreeLibrary(hDwm);
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Erişilebilirlik Tema Sistemi (Normal + 3 Temel Renk Körlüğü)
@@ -335,6 +362,13 @@ UIEngine::UIEngine()
 
 UIEngine::~UIEngine() {
     closeDashboard();
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        if (m_hActiveProcess && m_hActiveProcess != INVALID_HANDLE_VALUE) {
+            CloseHandle(m_hActiveProcess);
+            m_hActiveProcess = NULL;
+        }
+    }
     if (m_hStaticBrush) {
         DeleteObject(m_hStaticBrush);
         m_hStaticBrush = NULL;
@@ -368,11 +402,68 @@ bool UIEngine::initDashboardWindow(HINSTANCE hInstance) {
     return m_windowReady.load();
 }
 
-void UIEngine::setActiveProcess(HANDLE hProcess, DWORD pid, const std::string& name) {
-    std::lock_guard<std::mutex> lock(m_stateMutex);
-    m_hActiveProcess = hProcess;
-    m_state.activePID = pid;
-    m_state.processName = name.empty() ? "Harici Süreç" : name;
+void UIEngine::setActiveProcess(HANDLE hProcess, DWORD pid, const std::string& name, bool isAttached) {
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        if (m_hActiveProcess && m_hActiveProcess != INVALID_HANDLE_VALUE) {
+            CloseHandle(m_hActiveProcess);
+            m_hActiveProcess = NULL;
+        }
+        if (hProcess != NULL && hProcess != INVALID_HANDLE_VALUE) {
+            HANDLE hDup = NULL;
+            if (DuplicateHandle(GetCurrentProcess(), hProcess, GetCurrentProcess(), &hDup,
+                                PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE, FALSE, 0) ||
+                DuplicateHandle(GetCurrentProcess(), hProcess, GetCurrentProcess(), &hDup,
+                                PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, 0)) {
+                m_hActiveProcess = hDup;
+            }
+        }
+        m_internalProfiler.reset();
+        m_state.activePID = pid;
+        m_state.processName = name.empty() ? "Harici Süreç" : name;
+        m_state.isAttached = isAttached;
+        if (m_hActiveProcess != NULL) {
+            m_state.metrics = m_internalProfiler.sampleProcess(m_hActiveProcess);
+        }
+    }
+    if (m_hWnd && IsWindow(m_hWnd)) {
+        InvalidateRect(m_hWnd, NULL, FALSE);
+    }
+}
+
+void UIEngine::detachActiveProcess() {
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        if (m_hActiveProcess && m_hActiveProcess != INVALID_HANDLE_VALUE) {
+            CloseHandle(m_hActiveProcess);
+            m_hActiveProcess = NULL;
+        }
+        m_internalProfiler.reset();
+        m_state.activePID = 0;
+        m_state.processName = "SpecTer Beklemede...";
+        m_state.isAttached = false;
+        m_state.metrics = ProcessMetrics{};
+        m_lastBreachState = false;
+        m_history.push_back({0.0, 0});
+        while (m_history.size() > MAX_HISTORY_POINTS) {
+            m_history.pop_front();
+        }
+    }
+    if (m_hWnd && IsWindow(m_hWnd)) {
+        InvalidateRect(m_hWnd, NULL, FALSE);
+    }
+}
+
+void UIEngine::syncSandboxState(const SandboxConfig& cfg, bool enabled, size_t activeJobs) {
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_state.sandboxConfig = cfg;
+        m_state.sandboxEnabled = enabled;
+        m_state.activeJobCount = activeJobs;
+    }
+    if (m_hWnd && IsWindow(m_hWnd)) {
+        PostMessage(m_hWnd, WM_APP_SYNC_SANDBOX, 0, 0);
+    }
 }
 
 void UIEngine::updateDashboard(const DashboardState& state) {
@@ -406,15 +497,25 @@ void UIEngine::resizeDashboard(int width, int height) {
 }
 
 void UIEngine::closeDashboard() {
+    // Çalışan harici bir komut varsa sonlandır ve thread'i güvenle bekle (UAF önleme)
+    if (m_commandRunning.load() && m_interruptHandler) {
+        m_interruptHandler();
+    }
     if (m_running.load()) {
         m_running.store(false);
         if (m_hWnd && IsWindow(m_hWnd)) {
             PostMessage(m_hWnd, WM_CLOSE, 0, 0);
         }
-        if (m_guiThread.joinable()) {
+        if (m_guiThread.joinable() && GetCurrentThreadId() != m_guiThreadId) {
             m_guiThread.join();
         }
         m_hWnd = NULL;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_cmdThreadMutex);
+        if (m_cmdThread.joinable() && m_cmdThread.get_id() != std::this_thread::get_id()) {
+            m_cmdThread.join();
+        }
     }
 }
 
@@ -428,6 +529,7 @@ void UIEngine::setInterruptHandler(InterruptHandler handler) {
 }
 
 void UIEngine::guiThreadFunc(HINSTANCE hInstance) {
+    m_guiThreadId = GetCurrentThreadId();
     if (!hInstance) {
         hInstance = GetModuleHandle(NULL);
     }
@@ -450,11 +552,16 @@ void UIEngine::guiThreadFunc(HINSTANCE hInstance) {
 
     const char* CLASS_NAME = "SpecTerDashboardWindowClass";
 
+    HICON hIconBig = (HICON)LoadImageA(hInstance, MAKEINTRESOURCEA(IDI_SPECTER_ICON), IMAGE_ICON, 48, 48, LR_DEFAULTCOLOR);
+    HICON hIconSmall = (HICON)LoadImageA(hInstance, MAKEINTRESOURCEA(IDI_SPECTER_ICON), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
+
     WNDCLASSEXA wc = {};
     wc.cbSize        = sizeof(WNDCLASSEXA);
     wc.style         = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc   = UIEngine::WndProc;
     wc.hInstance     = hInstance;
+    wc.hIcon         = hIconBig;
+    wc.hIconSm       = hIconSmall;
     wc.hCursor       = LoadCursor(NULL, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     wc.lpszClassName = CLASS_NAME;
@@ -494,6 +601,13 @@ void UIEngine::guiThreadFunc(HINSTANCE hInstance) {
     }
 
     m_hWnd = hWnd;
+
+    if (hIconBig)   SendMessage(hWnd, WM_SETICON, ICON_BIG, (LPARAM)hIconBig);
+    if (hIconSmall) SendMessage(hWnd, WM_SETICON, ICON_SMALL, (LPARAM)hIconSmall);
+    {
+        ThemePalette P = activePalette();
+        ApplyThemedTitleBar(hWnd, P.bgMain, P.textPrimary, P.cardBorder);
+    }
 
     setupControls(hWnd);
 
@@ -619,12 +733,12 @@ LRESULT CALLBACK UIEngine::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
     case WM_TIMER:
         if (wParam == ID_TIMER_REFRESH && pThis) {
             // Aktif çalışan süreç varsa canlı profilleme yap ve grafiği güncelle
-            if (pThis->m_hActiveProcess != NULL && pThis->m_hActiveProcess != INVALID_HANDLE_VALUE) {
-                DWORD exitCode = 0;
-                if (GetExitCodeProcess(pThis->m_hActiveProcess, &exitCode) && exitCode == STILL_ACTIVE) {
-                    ProcessMetrics pm = pThis->m_internalProfiler.sampleProcess(pThis->m_hActiveProcess);
-                    {
-                        std::lock_guard<std::mutex> lock(pThis->m_stateMutex);
+            {
+                std::lock_guard<std::mutex> lock(pThis->m_stateMutex);
+                if (pThis->m_hActiveProcess != NULL && pThis->m_hActiveProcess != INVALID_HANDLE_VALUE) {
+                    DWORD exitCode = 0;
+                    if (GetExitCodeProcess(pThis->m_hActiveProcess, &exitCode) && exitCode == STILL_ACTIVE) {
+                        ProcessMetrics pm = pThis->m_internalProfiler.sampleProcess(pThis->m_hActiveProcess);
                         pThis->m_state.metrics = pm;
                         MetricSample sample;
                         sample.cpuUsagePercent = pm.cpuUsagePercent;
@@ -633,13 +747,31 @@ LRESULT CALLBACK UIEngine::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
                         while (pThis->m_history.size() > MAX_HISTORY_POINTS) {
                             pThis->m_history.pop_front();
                         }
+                    } else {
+                        CloseHandle(pThis->m_hActiveProcess);
+                        pThis->m_hActiveProcess = NULL;
+                        pThis->m_internalProfiler.reset();
+                        pThis->m_state.activePID = 0;
+                        pThis->m_state.processName = "SpecTer Beklemede...";
+                        pThis->m_state.isAttached = false;
+                        pThis->m_state.metrics = ProcessMetrics{};
+                        pThis->m_history.push_back({0.0, 0});
+                        while (pThis->m_history.size() > MAX_HISTORY_POINTS) {
+                            pThis->m_history.pop_front();
+                        }
                     }
                 } else {
-                    pThis->m_hActiveProcess = NULL;
+                    // Boşta (Idle) iken Kernel Handle Tree'nin 0 göstermemesi için SpecTer.exe'yi 500ms'de bir örnekle
+                    ULONGLONG nowTick = GetTickCount64();
+                    if (pThis->m_lastSelfSampleTick == 0 || (nowTick - pThis->m_lastSelfSampleTick) >= 500) {
+                        pThis->m_selfMetrics = pThis->m_selfProfiler.sampleProcess(GetCurrentProcess());
+                        pThis->m_lastSelfSampleTick = nowTick;
+                    }
                 }
             }
 
-            // Sandbox Limit Aşımı Tespiti ve Terminal Uyarısı (Fikir 3)
+            // Sandbox Limit Aşımı Tespiti ve Terminal Uyarısı
+            std::string breachWarning;
             {
                 std::lock_guard<std::mutex> lock(pThis->m_stateMutex);
                 bool isRamBreach = pThis->m_state.sandboxEnabled &&
@@ -652,19 +784,20 @@ LRESULT CALLBACK UIEngine::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
 
                 if (anyBreach && !pThis->m_lastBreachState) {
                     pThis->m_lastBreachState = true;
-                    std::string warn = "\r\n[⚠️ GÜVENLİK UYARISI]: Süreç sandbox kaynak sınırına dayandı!";
+                    breachWarning = "\r\n[⚠️ GÜVENLİK UYARISI]: Süreç sandbox kaynak sınırına dayandı!";
                     if (isRamBreach) {
-                        warn += " (RAM Sınırı: " + std::to_string(pThis->m_state.sandboxConfig.maxMemoryMB) + " MB)";
+                        breachWarning += " (RAM Sınırı: " + std::to_string(pThis->m_state.sandboxConfig.maxMemoryMB) + " MB)";
                     }
                     if (isCpuBreach) {
-                        warn += " (CPU Sınırı: %" + std::to_string(pThis->m_state.sandboxConfig.maxCpuPercent) + ")";
+                        breachWarning += " (CPU Sınırı: %" + std::to_string(pThis->m_state.sandboxConfig.maxCpuPercent) + ")";
                     }
-                    warn += "\r\n";
-                    pThis->printTerminalText(warn);
-                    pThis->printPrompt();
+                    breachWarning += "\r\n";
                 } else if (!anyBreach) {
                     pThis->m_lastBreachState = false;
                 }
+            }
+            if (!breachWarning.empty()) {
+                pThis->printTerminalText(breachWarning);
             }
 
             InvalidateRect(hWnd, NULL, FALSE);
@@ -729,6 +862,7 @@ LRESULT CALLBACK UIEngine::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
         // Tema değişimi her zaman GUI thread'inde uygulanır (GDI fırçaları thread-güvenli değildir)
         if (pThis) {
             const ThemePalette P = pThis->activePalette();
+            ApplyThemedTitleBar(hWnd, P.bgMain, P.textPrimary, P.cardBorder);
             HBRUSH hOldStatic = pThis->m_hStaticBrush;
             HBRUSH hOldTerm = pThis->m_hTermBrush;
             pThis->m_hStaticBrush = CreateSolidBrush(P.cardBg);
@@ -745,6 +879,73 @@ LRESULT CALLBACK UIEngine::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
             if (hOldStatic) DeleteObject(hOldStatic);
             if (hOldTerm) DeleteObject(hOldTerm);
             return 0;
+        }
+        break;
+
+    case WM_APP_TERM_FLUSH:
+        if (pThis) {
+            pThis->flushTerminalQueue();
+            return 0;
+        }
+        break;
+
+    case WM_APP_SYNC_SANDBOX:
+        if (pThis) {
+            SandboxConfig cfg;
+            {
+                std::lock_guard<std::mutex> lock(pThis->m_stateMutex);
+                cfg = pThis->m_state.sandboxConfig;
+            }
+            if (pThis->m_hTrackRam && IsWindow(pThis->m_hTrackRam)) {
+                int clampedRam = std::clamp(static_cast<int>(cfg.maxMemoryMB), 64, 2048);
+                SendMessage(pThis->m_hTrackRam, TBM_SETPOS, TRUE, clampedRam);
+            }
+            if (pThis->m_hTrackCpu && IsWindow(pThis->m_hTrackCpu)) {
+                int clampedCpu = std::clamp(static_cast<int>(cfg.maxCpuPercent), 10, 100);
+                SendMessage(pThis->m_hTrackCpu, TBM_SETPOS, TRUE, clampedCpu);
+            }
+            if (pThis->m_hBtnToggleSandbox && IsWindow(pThis->m_hBtnToggleSandbox)) {
+                InvalidateRect(pThis->m_hBtnToggleSandbox, NULL, TRUE);
+            }
+            InvalidateRect(hWnd, NULL, FALSE);
+            return 0;
+        }
+        break;
+
+    case WM_LBUTTONDOWN:
+        if (pThis) {
+            POINT pt = { (int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam) };
+            for (const auto& hb : pThis->m_treeHitboxes) {
+                if (PtInRect(&hb.rc, pt) && hb.nodeIndex >= 0 && hb.nodeIndex < 5) {
+                    pThis->m_treeExpanded[hb.nodeIndex] = !pThis->m_treeExpanded[hb.nodeIndex];
+                    InvalidateRect(hWnd, NULL, FALSE);
+                    return 0;
+                }
+            }
+        }
+        break;
+
+    case WM_MOUSEMOVE:
+        if (pThis) {
+            POINT pt = { (int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam) };
+            int found = -1;
+            for (const auto& hb : pThis->m_treeHitboxes) {
+                if (PtInRect(&hb.rc, pt)) {
+                    found = hb.nodeIndex;
+                    break;
+                }
+            }
+            if (found != pThis->m_hoveredTreeNode) {
+                pThis->m_hoveredTreeNode = found;
+                InvalidateRect(hWnd, NULL, FALSE);
+            }
+        }
+        break;
+
+    case WM_SETCURSOR:
+        if (pThis && LOWORD(lParam) == HTCLIENT && pThis->m_hoveredTreeNode >= 0) {
+            SetCursor(LoadCursor(NULL, IDC_HAND));
+            return TRUE;
         }
         break;
 
@@ -969,9 +1170,11 @@ void UIEngine::onDrawItem(LPDRAWITEMSTRUCT pDIS) {
 
         HBRUSH hSwBg = CreateSolidBrush(sbEnabled ? BlendColor(P.cardBg, P.accentSecondary, 0.32) : BlendColor(P.cardBg, P.cardBorder, 0.6));
         HPEN hSwPen = CreatePen(PS_SOLID, 1, sbEnabled ? P.accentSecondary : BlendColor(P.cardBorder, P.textMuted, 0.4));
-        SelectObject(hdc, hSwBg);
-        SelectObject(hdc, hSwPen);
+        HBRUSH hOldSwB = (HBRUSH)SelectObject(hdc, hSwBg);
+        HPEN hOldSwP = (HPEN)SelectObject(hdc, hSwPen);
         RoundRect(hdc, switchX, switchY, switchX + switchW, switchY + switchH, switchH, switchH);
+        SelectObject(hdc, hOldSwB);
+        SelectObject(hdc, hOldSwP);
         DeleteObject(hSwBg);
         DeleteObject(hSwPen);
 
@@ -982,9 +1185,11 @@ void UIEngine::onDrawItem(LPDRAWITEMSTRUCT pDIS) {
 
         HBRUSH hKnobBrush = CreateSolidBrush(sbEnabled ? P.accentSecondary : BlendColor(P.textMuted, P.textPrimary, 0.15));
         HPEN hKnobPen = CreatePen(PS_SOLID, 1, P.textPrimary);
-        SelectObject(hdc, hKnobBrush);
-        SelectObject(hdc, hKnobPen);
+        HBRUSH hOldKnB = (HBRUSH)SelectObject(hdc, hKnobBrush);
+        HPEN hOldKnP = (HPEN)SelectObject(hdc, hKnobPen);
         Ellipse(hdc, knobX - knobRadius, knobY - knobRadius, knobX + knobRadius, knobY + knobRadius);
+        SelectObject(hdc, hOldKnB);
+        SelectObject(hdc, hOldKnP);
         DeleteObject(hKnobBrush);
         DeleteObject(hKnobPen);
     }
@@ -1016,10 +1221,12 @@ void UIEngine::onPaint(HWND hWnd) {
     DeleteObject(hBgBrush);
 
     DashboardState stateCopy;
+    ProcessMetrics selfMetricsCopy;
     std::vector<MetricSample> historyCopy;
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
         stateCopy = m_state;
+        selfMetricsCopy = m_selfMetrics;
         historyCopy.assign(m_history.begin(), m_history.end());
     }
 
@@ -1052,6 +1259,9 @@ void UIEngine::onPaint(HWND hWnd) {
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, "Segoe UI");
 
     SetBkMode(hdc, TRANSPARENT);
+    HFONT  hOrigFont  = (HFONT)GetCurrentObject(hdc, OBJ_FONT);
+    HPEN   hOrigPen   = (HPEN)GetCurrentObject(hdc, OBJ_PEN);
+    HBRUSH hOrigBrush = (HBRUSH)GetCurrentObject(hdc, OBJ_BRUSH);
 
     // ─────────────────────────────────────────────────────────────────────────
     // 1. ÜST BAŞLIK BARI (Header Bar, y: 0..44)
@@ -1066,6 +1276,8 @@ void UIEngine::onPaint(HWND hWnd) {
         {S_X(32), S_Y(26)}, {S_X(26), S_Y(30)}, {S_X(20), S_Y(26)}
     };
     Polygon(hdc, logoPts, 6);
+    SelectObject(hdc, hOrigBrush);
+    SelectObject(hdc, hOrigPen);
     DeleteObject(hLogoBrush);
     DeleteObject(hLogoPen);
 
@@ -1075,13 +1287,14 @@ void UIEngine::onPaint(HWND hWnd) {
     SelectObject(hdc, hFontSub);
     TextOutUtf8(hdc, S_X(110), S_Y(14), ":: Kernel Observability & Sandboxed CLI/GUI Terminal", P.textMuted);
 
-    // Ortada Aktif Süreç Rozeti
-    std::string procText = "⚡ Süreç: " + (stateCopy.processName.empty() ? "Beklemede..." : stateCopy.processName);
+    // Ortada Aktif Süreç Rozeti (Attached modda farklı ikon & vurgu rengi)
+    std::string procPrefix = stateCopy.isAttached ? "🔗 İzleniyor: " : "⚡ Süreç: ";
+    std::string procText = procPrefix + (stateCopy.processName.empty() ? "Beklemede..." : stateCopy.processName);
     if (stateCopy.activePID > 0) {
         procText += " [PID: " + std::to_string(stateCopy.activePID) + "]";
     }
     SelectObject(hdc, hFontBold);
-    TextOutUtf8(hdc, S_X(590), S_Y(13), procText, P.textPrimary);
+    TextOutUtf8(hdc, S_X(590), S_Y(13), procText, stateCopy.isAttached ? P.accentPrimary : P.textPrimary);
 
     // Sağ Üst Sandbox Durum Rozeti (Limit aşımında yanıp söner)
     RECT rBadge = { S_X(1200), S_Y(8), S_X(1380), S_Y(36) };
@@ -1110,6 +1323,8 @@ void UIEngine::onPaint(HWND hWnd) {
     SelectObject(hdc, hBadgeBrush);
     SelectObject(hdc, hBadgePen);
     RoundRect(hdc, rBadge.left, rBadge.top, rBadge.right, rBadge.bottom, S_D(12), S_D(12));
+    SelectObject(hdc, hOrigBrush);
+    SelectObject(hdc, hOrigPen);
     DeleteObject(hBadgeBrush);
     DeleteObject(hBadgePen);
 
@@ -1126,6 +1341,8 @@ void UIEngine::onPaint(HWND hWnd) {
     SelectObject(hdc, hLeftCardBg);
     SelectObject(hdc, hLeftCardPen);
     RoundRect(hdc, rLeftCard.left, rLeftCard.top, rLeftCard.right, rLeftCard.bottom, S_D(16), S_D(16));
+    SelectObject(hdc, hOrigBrush);
+    SelectObject(hdc, hOrigPen);
     DeleteObject(hLeftCardBg);
     DeleteObject(hLeftCardPen);
 
@@ -1137,6 +1354,7 @@ void UIEngine::onPaint(HWND hWnd) {
     SelectObject(hdc, hTermSep);
     MoveToEx(hdc, S_X(26), S_Y(88), NULL);
     LineTo(hdc, S_X(564), S_Y(88));
+    SelectObject(hdc, hOrigPen);
     DeleteObject(hTermSep);
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -1213,6 +1431,7 @@ void UIEngine::onPaint(HWND hWnd) {
         Arc(hdc, gaugeCenterX - gaugeRadius, gaugeCenterY - gaugeRadius,
                  gaugeCenterX + gaugeRadius, gaugeCenterY + gaugeRadius,
                  sx, sy, ex, ey);
+        SelectObject(hdc, hOrigPen);
         DeleteObject(hGlowPen);
 
         // Ana parlak yay
@@ -1221,6 +1440,7 @@ void UIEngine::onPaint(HWND hWnd) {
         Arc(hdc, gaugeCenterX - gaugeRadius, gaugeCenterY - gaugeRadius,
                  gaugeCenterX + gaugeRadius, gaugeCenterY + gaugeRadius,
                  sx, sy, ex, ey);
+        SelectObject(hdc, hOrigPen);
         DeleteObject(hCpuPen);
     }
 
@@ -1250,7 +1470,9 @@ void UIEngine::onPaint(HWND hWnd) {
     RECT rRamBg = { col1X + S_D(26), row1Y + S_D(270), col1X + cardW - S_D(26), row1Y + S_D(282) };
     HBRUSH hRamBgBrush = CreateSolidBrush(P.gridColor);
     SelectObject(hdc, hRamBgBrush);
+    SelectObject(hdc, hOrigPen);
     RoundRect(hdc, rRamBg.left, rRamBg.top, rRamBg.right, rRamBg.bottom, S_D(8), S_D(8));
+    SelectObject(hdc, hOrigBrush);
     DeleteObject(hRamBgBrush);
 
     double ramRatio = std::clamp(static_cast<double>(stateCopy.metrics.workingSetSizeMB) / static_cast<double>(maxLimitMB), 0.0, 1.0);
@@ -1261,72 +1483,124 @@ void UIEngine::onPaint(HWND hWnd) {
         HBRUSH hRamFillBrush = CreateSolidBrush(ramColor);
         SelectObject(hdc, hRamFillBrush);
         RoundRect(hdc, rRamFill.left, rRamFill.top, rRamFill.right, rRamFill.bottom, S_D(8), S_D(8));
+        SelectObject(hdc, hOrigBrush);
         DeleteObject(hRamFillBrush);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // KART 2 (Col 2, Row 1): "KERNEL HANDLE TREE"
+    // KART 2 (Col 2, Row 1): "KERNEL HANDLE TREE" (Canlı & Tıklanabilir Ağaç)
     // ─────────────────────────────────────────────────────────────────────────
     drawDashboardCard(col2X, row1Y, cardW, cardH, "KERNEL HANDLE TREE");
 
+    m_treeHitboxes.clear();
     SelectObject(hdc, hFontTree);
-    int treeX = col2X + S_D(24);
-    int treeY = row1Y + S_D(54);
-    int lineH = S_D(29);
+    int treeX = col2X + S_D(22);
+    int treeY = row1Y + S_D(48);
+    int lineH = S_D(26);
+    int maxTreeY = row1Y + cardH - S_D(20);
+    const bool hasActive = (stateCopy.activePID > 0);
+    const ProcessMetrics& treeM = hasActive ? stateCopy.metrics : selfMetricsCopy;
+    const DWORD displayPid = hasActive ? stateCopy.activePID : GetCurrentProcessId();
+    const std::string displayProc = hasActive
+        ? (stateCopy.processName.empty() ? "process" : stateCopy.processName)
+        : "SpecTer.exe (Self)";
 
-    // Line 1: v 📁 Process (PID: ...)
+    // Kart içi yardımcı: tıklanabilir grup satırı çizer ve hitbox kaydeder
+    auto drawTreeGroup = [&](int nodeIdx, const std::string& label, COLORREF folderCol, COLORREF textCol) -> bool {
+        if (treeY + lineH > maxTreeY) return false;
+        RECT rRow = { col2X + S_D(14), treeY - S_D(2), col2X + cardW - S_D(14), treeY + lineH - S_D(4) };
+        m_treeHitboxes.push_back({ rRow, nodeIdx });
+
+        if (m_hoveredTreeNode == nodeIdx) {
+            HBRUSH hHov = CreateSolidBrush(BlendColor(P.cardBg, P.accentPrimary, 0.14));
+            HPEN hHovPen = CreatePen(PS_SOLID, 1, BlendColor(P.cardBorder, P.accentPrimary, 0.4));
+            SelectObject(hdc, hHov);
+            SelectObject(hdc, hHovPen);
+            RoundRect(hdc, rRow.left, rRow.top, rRow.right, rRow.bottom, S_D(6), S_D(6));
+            SelectObject(hdc, hOrigBrush);
+            SelectObject(hdc, hOrigPen);
+            DeleteObject(hHov);
+            DeleteObject(hHovPen);
+        }
+
+        bool exp = m_treeExpanded[nodeIdx];
+        DrawChevron(hdc, treeX + S_D(14), treeY + S_D(3), exp, P.textMuted);
+        DrawFolderIcon(hdc, treeX + S_D(28), treeY + S_D(1), folderCol);
+        TextOutUtf8(hdc, treeX + S_D(48), treeY, label, textCol);
+        treeY += lineH;
+        return exp;
+    };
+
+    auto drawTreeLeaf = [&](const std::string& label, COLORREF iconCol, COLORREF textCol) {
+        if (treeY + lineH > maxTreeY) return;
+        DrawDocIcon(hdc, treeX + S_D(48), treeY + S_D(1), iconCol);
+        TextOutUtf8(hdc, treeX + S_D(66), treeY, label, textCol);
+        treeY += lineH;
+    };
+
+    // Kök Düğüm: Süreç adı + PID
     DrawChevron(hdc, treeX, treeY + S_D(3), true, P.textMuted);
     DrawFolderIcon(hdc, treeX + S_D(14), treeY + S_D(1), P.accentPrimary);
-    std::string treeP = "Process (" + std::to_string(stateCopy.activePID > 0 ? 3 : 1) + ")";
-    TextOutUtf8(hdc, treeX + S_D(34), treeY, treeP, BlendColor(P.textLabel, P.textPrimary, 0.7));
+    std::string treeRoot = displayProc + " [PID: " + std::to_string(displayPid) + "]";
+    TextOutUtf8(hdc, treeX + S_D(34), treeY, treeRoot, BlendColor(P.textLabel, P.textPrimary, 0.8));
     treeY += lineH;
 
-    // Line 2:   > 📁 Thread (1)
-    DrawChevron(hdc, treeX + S_D(16), treeY + S_D(3), false, P.textMuted);
-    DrawFolderIcon(hdc, treeX + S_D(30), treeY + S_D(1), BlendColor(P.textMuted, P.textPrimary, 0.4));
-    TextOutUtf8(hdc, treeX + S_D(50), treeY, "Thread (1)", P.textMuted);
-    treeY += lineH;
+    // 0) Threads (Toolhelp32Snapshot)
+    if (drawTreeGroup(0, "Threads (" + std::to_string(treeM.threadCount) + ")",
+                      P.accentPrimary, BlendColor(P.textLabel, P.textPrimary, 0.72))) {
+        if (!treeM.threadIds.empty()) {
+            drawTreeLeaf("Main TID: " + std::to_string(treeM.threadIds[0]) + " (Active)", P.textMuted, P.textMuted);
+            if (treeM.threadIds.size() >= 2) {
+                std::string t2 = "Worker TID: " + std::to_string(treeM.threadIds[1]);
+                if (treeM.threadCount > 2) {
+                    t2 += " (+" + std::to_string(treeM.threadCount - 2) + " thread)";
+                }
+                drawTreeLeaf(t2, P.textMuted, P.textMuted);
+            }
+        } else {
+            drawTreeLeaf("Örnekleniyor...", P.textMuted, P.textMuted);
+        }
+    }
 
-    // Line 3:   v 📁 Thread (2)
-    DrawChevron(hdc, treeX + S_D(16), treeY + S_D(3), true, P.textMuted);
-    DrawFolderIcon(hdc, treeX + S_D(30), treeY + S_D(1), BlendColor(P.textMuted, P.textPrimary, 0.4));
-    std::string threadNode = "Thread (" + std::to_string(std::max<DWORD>(2, stateCopy.metrics.threadCount)) + ")";
-    TextOutUtf8(hdc, treeX + S_D(50), treeY, threadNode, BlendColor(P.textLabel, P.textPrimary, 0.7));
-    treeY += lineH;
+    // 1) Kernel Handles & GUI Objects (GetProcessHandleCount + GetGuiResources)
+    if (drawTreeGroup(1, "Kernel Handles (" + std::to_string(treeM.openHandleCount) + ")",
+                      BlendColor(P.textMuted, P.textPrimary, 0.45), BlendColor(P.textLabel, P.textPrimary, 0.7))) {
+        drawTreeLeaf("GDI Objects: " + std::to_string(treeM.gdiObjectCount) +
+                     " | USER Objects: " + std::to_string(treeM.userObjectCount),
+                     P.accentPrimary, P.textMuted);
+    }
 
-    // Line 4:       📄 Win32 A00 (2)
-    DrawDocIcon(hdc, treeX + S_D(52), treeY + S_D(1), P.textMuted);
-    TextOutUtf8(hdc, treeX + S_D(70), treeY, "Win32 A00 (2)", P.textMuted);
-    treeY += lineH;
+    // 2) Memory Counters (PSAPI WorkingSet / Peak / Private / PageFaults)
+    if (drawTreeGroup(2, "Memory Counters (" + std::to_string(treeM.workingSetSizeMB) + " MB)",
+                      P.accentSecondary, BlendColor(P.textLabel, P.textPrimary, 0.72))) {
+        drawTreeLeaf("WS: " + std::to_string(treeM.workingSetSizeMB) + "M | Peak: "
+                     + std::to_string(treeM.peakWorkingSetSizeMB) + "M | Priv: "
+                     + std::to_string(treeM.privateBytesMB) + "M",
+                     P.accentSecondary, P.textMuted);
+        drawTreeLeaf("Page Faults: " + std::to_string(treeM.pageFaultCount),
+                     P.textMuted, P.textMuted);
+    }
 
-    // Line 5:       📄 Win32 CPU (1)
-    DrawDocIcon(hdc, treeX + S_D(52), treeY + S_D(1), P.textMuted);
-    TextOutUtf8(hdc, treeX + S_D(70), treeY, "Win32 CPU (1)", P.textMuted);
-    treeY += lineH;
+    // 3) I/O & Pipes (GetProcessIoCounters + Anonymous Pipe / Live Attach)
+    std::string ioTitle = stateCopy.isAttached
+        ? "Live Attach & I/O (OpenProcess)"
+        : (hasActive ? "Anonymous Pipes & I/O (2)" : "Process I/O & Pipes");
+    if (drawTreeGroup(3, ioTitle, stateCopy.isAttached ? P.accentPrimary : P.accentWarning,
+                      stateCopy.isAttached ? P.accentPrimary : BlendColor(P.textLabel, P.textPrimary, 0.7))) {
+        drawTreeLeaf("Read: " + std::to_string(treeM.ioReadKB) + " KB | Write: " + std::to_string(treeM.ioWriteKB) + " KB",
+                     P.accentWarning, P.textMuted);
+    }
 
-    // Line 6:   > 📁 Win32 Handle Trees (3)
-    DrawChevron(hdc, treeX + S_D(16), treeY + S_D(3), false, P.textMuted);
-    DrawFolderIcon(hdc, treeX + S_D(30), treeY + S_D(1), BlendColor(P.textMuted, P.textPrimary, 0.4));
-    std::string handleTrees = "Win32 Handle Trees (" + std::to_string(stateCopy.metrics.openHandleCount > 0 ? stateCopy.metrics.openHandleCount : 3) + ")";
-    TextOutUtf8(hdc, treeX + S_D(50), treeY, handleTrees, P.textMuted);
-    treeY += lineH;
-
-    // Line 7:   > 📁 Anonymous Pipes (2)
-    DrawChevron(hdc, treeX + S_D(16), treeY + S_D(3), false, P.textMuted);
-    DrawFolderIcon(hdc, treeX + S_D(30), treeY + S_D(1), P.accentWarning);
-    TextOutUtf8(hdc, treeX + S_D(50), treeY, "Anonymous Pipes (2)", P.textMuted);
-    treeY += lineH;
-
-    // Line 8:   > 📁 Win32 Handle (3)
-    DrawChevron(hdc, treeX + S_D(16), treeY + S_D(3), false, P.textMuted);
-    DrawFolderIcon(hdc, treeX + S_D(30), treeY + S_D(1), BlendColor(P.textMuted, P.textPrimary, 0.4));
-    TextOutUtf8(hdc, treeX + S_D(50), treeY, "Win32 Handle (3)", P.textMuted);
-    treeY += lineH;
-
-    // Line 9:   > 📁 Anonymous Pipes (1)
-    DrawChevron(hdc, treeX + S_D(16), treeY + S_D(3), false, P.textMuted);
-    DrawFolderIcon(hdc, treeX + S_D(30), treeY + S_D(1), P.accentWarning);
-    TextOutUtf8(hdc, treeX + S_D(50), treeY, "Anonymous Pipes (1)", P.textMuted);
+    // 4) Job Object Sandbox
+    std::string jobTitle = std::string("Job Object (")
+                         + (stateCopy.sandboxEnabled ? "AKTİF" : "KAPALI")
+                         + " | Job: " + std::to_string(stateCopy.activeJobCount) + ")";
+    if (drawTreeGroup(4, jobTitle, stateCopy.sandboxEnabled ? P.accentSecondary : P.textMuted,
+                      stateCopy.sandboxEnabled ? P.accentSecondary : P.textMuted)) {
+        drawTreeLeaf("Cap: " + std::to_string(stateCopy.sandboxConfig.maxMemoryMB) + " MB RAM / %"
+                     + std::to_string(stateCopy.sandboxConfig.maxCpuPercent) + " CPU (Kill-on-Close)",
+                     stateCopy.sandboxEnabled ? P.accentSecondary : P.textMuted, P.textMuted);
+    }
 
     // ─────────────────────────────────────────────────────────────────────────
     // KART 3 (Col 1, Row 2): "SANDBOXING"
@@ -1371,6 +1645,8 @@ void UIEngine::onPaint(HWND hWnd) {
     SelectObject(hdc, hGraphBg);
     SelectObject(hdc, hGraphBorder);
     RoundRect(hdc, rGraph.left, rGraph.top, rGraph.right, rGraph.bottom, S_D(10), S_D(10));
+    SelectObject(hdc, hOrigBrush);
+    SelectObject(hdc, hOrigPen);
     DeleteObject(hGraphBg);
     DeleteObject(hGraphBorder);
 
@@ -1490,6 +1766,8 @@ void UIEngine::onPaint(HWND hWnd) {
     SelectObject(hdc, hCpuDotBrush);
     SelectObject(hdc, hCpuDotPen);
     Ellipse(hdc, legCenterX - S_D(78), legY + S_D(4), legCenterX - S_D(70), legY + S_D(12));
+    SelectObject(hdc, hOrigBrush);
+    SelectObject(hdc, hOrigPen);
     DeleteObject(hCpuDotBrush);
     DeleteObject(hCpuDotPen);
     TextOutUtf8(hdc, legCenterX - S_D(66), legY, "CPU (%)", P.textPrimary);
@@ -1501,9 +1779,15 @@ void UIEngine::onPaint(HWND hWnd) {
     SelectObject(hdc, hRamDotPen);
     if (P.shapeMarkers) Rectangle(hdc, legCenterX + S_D(16), legY + S_D(4), legCenterX + S_D(24), legY + S_D(12));
     else Ellipse(hdc, legCenterX + S_D(16), legY + S_D(4), legCenterX + S_D(24), legY + S_D(12));
+    SelectObject(hdc, hOrigBrush);
+    SelectObject(hdc, hOrigPen);
     DeleteObject(hRamDotBrush);
     DeleteObject(hRamDotPen);
     TextOutUtf8(hdc, legCenterX + S_D(29), legY, "RAM (MB)", P.textPrimary);
+
+    SelectObject(hdc, hOrigFont);
+    SelectObject(hdc, hOrigPen);
+    SelectObject(hdc, hOrigBrush);
 
     DeleteObject(hFontLogo);
     DeleteObject(hFontTitle);
@@ -1522,6 +1806,45 @@ void UIEngine::onPaint(HWND hWnd) {
     EndPaint(hWnd, &ps);
 }
 
+// ── UTF-8 <-> UTF-16 Yardımcıları (Gömülü Terminal Unicode Güvenliği) ──
+static std::wstring Utf8ToWide(const std::string& utf8) {
+    if (utf8.empty()) return L"";
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), NULL, 0);
+    if (wlen <= 0) return L"";
+    std::wstring ws(wlen, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), &ws[0], wlen);
+    return ws;
+}
+
+static std::string WideToUtf8(const std::wstring& ws) {
+    if (ws.empty()) return "";
+    int ulen = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), static_cast<int>(ws.size()), NULL, 0, NULL, NULL);
+    if (ulen <= 0) return "";
+    std::string out(ulen, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), static_cast<int>(ws.size()), &out[0], ulen, NULL, NULL);
+    return out;
+}
+
+static std::wstring GetEditTextW(HWND hEdit) {
+    int textLen = GetWindowTextLengthW(hEdit);
+    if (textLen <= 0) return L"";
+    std::wstring buf(static_cast<size_t>(textLen) + 1, L'\0');
+    int copied = GetWindowTextW(hEdit, &buf[0], textLen + 1);
+    buf.resize(static_cast<size_t>((copied > 0) ? copied : 0));
+    return buf;
+}
+
+static size_t FindPromptInputStartW(const std::wstring& fullText) {
+    size_t lastPrompt = fullText.rfind(L"SpecTer [");
+    if (lastPrompt != std::wstring::npos) {
+        size_t arrowPos = fullText.find(L"]> ", lastPrompt);
+        if (arrowPos != std::wstring::npos) {
+            return arrowPos + 3;
+        }
+    }
+    return 0;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Gömülü Terminal Subclass (Klavye, Komut Geçmişi & Kısayol Yönetimi)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1537,6 +1860,17 @@ LRESULT CALLBACK UIEngine::TerminalEditProc(HWND hWnd, UINT msg, WPARAM wParam, 
         if (wParam == VK_TAB) {
             return 0; // Tab karakteri basılmasını engelle
         }
+        // Prompt'un öncesinde karakter yazılmasını engelle (imleci sona taşı)
+        if (wParam >= 32 && !(GetKeyState(VK_CONTROL) & 0x8000)) {
+            std::wstring fullText = GetEditTextW(hWnd);
+            size_t inputStart = FindPromptInputStartW(fullText);
+            DWORD startSel = 0, endSel = 0;
+            SendMessageW(hWnd, EM_GETSEL, (WPARAM)&startSel, (LPARAM)&endSel);
+            if (startSel < inputStart) {
+                DWORD endPos = static_cast<DWORD>(fullText.size());
+                SendMessageW(hWnd, EM_SETSEL, (WPARAM)endPos, (LPARAM)endPos);
+            }
+        }
     }
 
     if (msg == WM_KEYDOWN) {
@@ -1546,7 +1880,30 @@ LRESULT CALLBACK UIEngine::TerminalEditProc(HWND hWnd, UINT msg, WPARAM wParam, 
             }
         }
 
-        // TAB : Otomatik Tamamlama (Fikir 4)
+        // Prompt koruma: Backspace / Sol Ok / Home tuşları "SpecTer [...]>" kısmını silemez
+        if (wParam == VK_BACK || wParam == VK_LEFT || wParam == VK_HOME) {
+            std::wstring fullText = GetEditTextW(hWnd);
+            size_t inputStart = FindPromptInputStartW(fullText);
+            DWORD startSel = 0, endSel = 0;
+            SendMessageW(hWnd, EM_GETSEL, (WPARAM)&startSel, (LPARAM)&endSel);
+
+            if (wParam == VK_HOME) {
+                SendMessageW(hWnd, EM_SETSEL, (WPARAM)inputStart, (LPARAM)inputStart);
+                return 0;
+            }
+            if (wParam == VK_BACK && startSel == endSel && startSel <= inputStart) {
+                return 0;
+            }
+            if (wParam == VK_LEFT && startSel == endSel && startSel <= inputStart) {
+                return 0;
+            }
+            if (wParam == VK_BACK && startSel < inputStart) {
+                SendMessageW(hWnd, EM_SETSEL, (WPARAM)inputStart, (LPARAM)(endSel > inputStart ? endSel : inputStart));
+                return 0;
+            }
+        }
+
+        // TAB : Otomatik Tamamlama
         if (wParam == VK_TAB) {
             if (pThis) {
                 pThis->handleTabCompletion();
@@ -1565,21 +1922,21 @@ LRESULT CALLBACK UIEngine::TerminalEditProc(HWND hWnd, UINT msg, WPARAM wParam, 
         // Ctrl+L : Terminal Ekranını Temizleme
         if ((GetKeyState(VK_CONTROL) & 0x8000) && (wParam == 'L' || wParam == 'l')) {
             if (pThis) {
-                pThis->clearTerminal();
+                pThis->clearTerminal(true);
             }
             return 0;
         }
 
         // Ctrl+A : Tüm Metni Seçme
         if ((GetKeyState(VK_CONTROL) & 0x8000) && (wParam == 'A' || wParam == 'a')) {
-            SendMessageA(hWnd, EM_SETSEL, 0, -1);
+            SendMessageW(hWnd, EM_SETSEL, 0, -1);
             return 0;
         }
 
         // Ctrl+C : Süreci Kesme veya Seçimi Kopyalama
         if ((GetKeyState(VK_CONTROL) & 0x8000) && (wParam == 'C' || wParam == 'c')) {
             DWORD startSel = 0, endSel = 0;
-            SendMessageA(hWnd, EM_GETSEL, (WPARAM)&startSel, (LPARAM)&endSel);
+            SendMessageW(hWnd, EM_GETSEL, (WPARAM)&startSel, (LPARAM)&endSel);
             if (startSel == endSel) {
                 // Seçili metin yoksa çalışan alt süreci durdur (SIGINT benzeri)
                 if (pThis && pThis->m_interruptHandler) {
@@ -1593,21 +1950,14 @@ LRESULT CALLBACK UIEngine::TerminalEditProc(HWND hWnd, UINT msg, WPARAM wParam, 
         if (wParam == VK_RETURN) {
             if (!pThis) return 0;
 
-            int textLen = GetWindowTextLengthA(hWnd);
-            std::vector<char> buf(textLen + 1, 0);
-            GetWindowTextA(hWnd, buf.data(), textLen + 1);
-
-            std::string fullText(buf.data());
-            size_t lastPrompt = fullText.rfind("SpecTer [");
-            std::string cmd;
-            if (lastPrompt != std::string::npos) {
-                size_t arrowPos = fullText.find("]> ", lastPrompt);
-                if (arrowPos != std::string::npos) {
-                    cmd = fullText.substr(arrowPos + 3);
-                }
-            } else {
-                cmd = fullText;
+            // Halihazırda çalışan bir komut varsa yeni komut çakışmasını önle
+            if (pThis->m_commandRunning.load()) {
+                return 0;
             }
+
+            std::wstring fullText = GetEditTextW(hWnd);
+            size_t inputStart = FindPromptInputStartW(fullText);
+            std::string cmd = WideToUtf8(fullText.substr(inputStart));
 
             while (!cmd.empty() && (cmd.back() == '\r' || cmd.back() == '\n' || cmd.back() == ' ')) {
                 cmd.pop_back();
@@ -1635,12 +1985,22 @@ LRESULT CALLBACK UIEngine::TerminalEditProc(HWND hWnd, UINT msg, WPARAM wParam, 
                 pThis->m_termHistoryIndex = (int)pThis->m_termHistory.size();
 
                 std::string cmdToExec = cmd;
-                std::thread([pThis, cmdToExec]() {
-                    if (pThis->m_commandHandler) {
-                        pThis->m_commandHandler(cmdToExec);
+                pThis->m_commandRunning.store(true);
+                {
+                    std::lock_guard<std::mutex> lock(pThis->m_cmdThreadMutex);
+                    if (pThis->m_cmdThread.joinable()) {
+                        pThis->m_cmdThread.join();
                     }
-                    pThis->printPrompt();
-                }).detach();
+                    pThis->m_cmdThread = std::thread([pThis, cmdToExec]() {
+                        if (pThis->m_commandHandler) {
+                            pThis->m_commandHandler(cmdToExec);
+                        }
+                        pThis->m_commandRunning.store(false);
+                        if (pThis->m_running.load()) {
+                            pThis->printPrompt();
+                        }
+                    });
+                }
             } else {
                 pThis->printPrompt();
             }
@@ -1683,23 +2043,56 @@ void UIEngine::setCommandHandler(CommandHandler handler) {
     m_commandHandler = handler;
 }
 
-void UIEngine::printTerminalText(const std::string& text) {
+void UIEngine::flushTerminalQueue() {
     if (!m_hTerminalEdit || !IsWindow(m_hTerminalEdit)) return;
 
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, NULL, 0);
-    if (wlen <= 0) return;
-    std::vector<wchar_t> wbuf(wlen);
-    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, wbuf.data(), wlen);
+    std::deque<TermOp> ops;
+    {
+        std::lock_guard<std::mutex> lock(m_termQueueMutex);
+        ops.swap(m_termQueue);
+    }
 
-    int len = GetWindowTextLengthW(m_hTerminalEdit);
-    SendMessageW(m_hTerminalEdit, EM_SETSEL, (WPARAM)len, (LPARAM)len);
-    SendMessageW(m_hTerminalEdit, EM_REPLACESEL, FALSE, (LPARAM)wbuf.data());
-    SendMessageW(m_hTerminalEdit, EM_SCROLLCARET, 0, 0);
+    for (const auto& op : ops) {
+        if (op.clear) {
+            SetWindowTextW(m_hTerminalEdit, L"");
+        }
+        if (!op.text.empty()) {
+            std::wstring ws = Utf8ToWide(op.text);
+            if (!ws.empty()) {
+                int len = GetWindowTextLengthW(m_hTerminalEdit);
+                SendMessageW(m_hTerminalEdit, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+                SendMessageW(m_hTerminalEdit, EM_REPLACESEL, FALSE, (LPARAM)ws.c_str());
+                SendMessageW(m_hTerminalEdit, EM_SCROLLCARET, 0, 0);
+            }
+        }
+    }
 }
 
-void UIEngine::clearTerminal() {
-    if (m_hTerminalEdit && IsWindow(m_hTerminalEdit)) {
-        SetWindowTextA(m_hTerminalEdit, "");
+void UIEngine::printTerminalText(const std::string& text) {
+    if (!m_hWnd || !IsWindow(m_hWnd)) return;
+    {
+        std::lock_guard<std::mutex> lock(m_termQueueMutex);
+        m_termQueue.push_back({ false, text });
+    }
+    if (GetCurrentThreadId() == m_guiThreadId) {
+        flushTerminalQueue();
+    } else {
+        PostMessage(m_hWnd, WM_APP_TERM_FLUSH, 0, 0);
+    }
+}
+
+void UIEngine::clearTerminal(bool showPrompt) {
+    if (!m_hWnd || !IsWindow(m_hWnd)) return;
+    {
+        std::lock_guard<std::mutex> lock(m_termQueueMutex);
+        m_termQueue.push_back({ true, "" });
+    }
+    if (GetCurrentThreadId() == m_guiThreadId) {
+        flushTerminalQueue();
+    } else {
+        PostMessage(m_hWnd, WM_APP_TERM_FLUSH, 0, 0);
+    }
+    if (showPrompt) {
         printPrompt();
     }
 }
@@ -1717,20 +2110,11 @@ void UIEngine::printPrompt() {
 void UIEngine::replaceCurrentInput(const std::string& input) {
     if (!m_hTerminalEdit || !IsWindow(m_hTerminalEdit)) return;
 
-    int textLen = GetWindowTextLengthA(m_hTerminalEdit);
-    std::vector<char> buf(textLen + 1, 0);
-    GetWindowTextA(m_hTerminalEdit, buf.data(), textLen + 1);
-
-    std::string fullText(buf.data());
-    size_t lastPrompt = fullText.rfind("SpecTer [");
-    if (lastPrompt != std::string::npos) {
-        size_t arrowPos = fullText.find("]> ", lastPrompt);
-        if (arrowPos != std::string::npos) {
-            size_t inputStart = arrowPos + 3;
-            SendMessageA(m_hTerminalEdit, EM_SETSEL, (WPARAM)inputStart, (LPARAM)textLen);
-            SendMessageA(m_hTerminalEdit, EM_REPLACESEL, FALSE, (LPARAM)input.c_str());
-        }
-    }
+    std::wstring fullText = GetEditTextW(m_hTerminalEdit);
+    size_t inputStart = FindPromptInputStartW(fullText);
+    std::wstring wInput = Utf8ToWide(input);
+    SendMessageW(m_hTerminalEdit, EM_SETSEL, (WPARAM)inputStart, (LPARAM)fullText.size());
+    SendMessageW(m_hTerminalEdit, EM_REPLACESEL, FALSE, (LPARAM)wInput.c_str());
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1789,21 +2173,9 @@ void UIEngine::updateLayout(int cx, int cy) {
 void UIEngine::handleTabCompletion() {
     if (!m_hTerminalEdit || !IsWindow(m_hTerminalEdit)) return;
 
-    int textLen = GetWindowTextLengthA(m_hTerminalEdit);
-    std::vector<char> buf(textLen + 1, 0);
-    GetWindowTextA(m_hTerminalEdit, buf.data(), textLen + 1);
-
-    std::string fullText(buf.data());
-    size_t lastPrompt = fullText.rfind("SpecTer [");
-    std::string cmd;
-    if (lastPrompt != std::string::npos) {
-        size_t arrowPos = fullText.find("]> ", lastPrompt);
-        if (arrowPos != std::string::npos) {
-            cmd = fullText.substr(arrowPos + 3);
-        }
-    } else {
-        cmd = fullText;
-    }
+    std::wstring fullText = GetEditTextW(m_hTerminalEdit);
+    size_t inputStart = FindPromptInputStartW(fullText);
+    std::string cmd = WideToUtf8(fullText.substr(inputStart));
 
     // Tab ile ardışık eşleşmeler arasında döngü yapma
     if (!m_tabMatches.empty() && !m_lastTabPrefix.empty()) {
@@ -1835,16 +2207,18 @@ void UIEngine::handleTabCompletion() {
     std::string baseLower = ToLowerAscii(baseTrim);
 
     if (baseLower.empty()) {
-        // Yerleşik komut sözlüğü
+        // Yerleşik komut sözlüğü (yalnızca gerçekte desteklenen komutlar)
         candidates = {
-            "bench", "cat", "cd", "chdir", "clear", "cls", "copy", "cp",
-            "date", "del", "delete", "demo", "dir", "echo", "erase", "exit",
+            "attach", "cat", "cd", "chdir", "clear", "cls", "copy", "cp",
+            "date", "del", "delete", "detach", "dir", "echo", "erase", "exit",
             "export", "help", "history", "job", "kill", "ls", "md", "mkdir",
             "move", "mv", "procs", "ps", "quit", "rd", "ren", "rename",
             "report", "rm", "rmdir", "sandbox", "stress", "sysinfo",
-            "systeminfo", "taskkill", "tema", "theme", "time", "timeit",
+            "systeminfo", "taskkill", "tema", "test", "tests", "theme", "time",
             "touch", "type"
         };
+    } else if (baseLower == "attach") {
+        candidates = { "self", "notepad", "explorer", "chrome", "msedge", "cmd" };
     } else if (baseLower == "sandbox" || baseLower == "job") {
         candidates = { "on", "off", "status", "set", "ram", "cpu" };
     } else if (baseLower == "sandbox set") {
@@ -1854,8 +2228,6 @@ void UIEngine::handleTabCompletion() {
             "normal", "protan", "deutan", "tritan", "sonraki",
             "goster", "renk", "isaret", "sifirla", "kaydet", "yukle", "yardim"
         };
-    } else if (baseLower == "ps" || baseLower == "procs") {
-        candidates = { "top", "mem", "cpu" };
     }
 
     // Bulunulan dizindeki dosya ve klasörleri de eşleştir

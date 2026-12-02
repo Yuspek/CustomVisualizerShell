@@ -56,17 +56,16 @@ ProcessMetrics Profiler::sampleProcess(HANDLE hProcess) {
     // ══════════════════════════════════════════════════════════════════
     //  1) RAM Ölçümü — GetProcessMemoryInfo (psapi.h)
     // ══════════════════════════════════════════════════════════════════
-    PROCESS_MEMORY_COUNTERS pmc;
+    PROCESS_MEMORY_COUNTERS_EX pmc;
     ZeroMemory(&pmc, sizeof(pmc));
     pmc.cb = sizeof(pmc);
 
-    if (GetProcessMemoryInfo(hEffective, &pmc, sizeof(pmc))) {
+    if (GetProcessMemoryInfo(hEffective, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
         metrics.workingSetSizeMB     = (pmc.WorkingSetSize > 0) ? std::max<size_t>(1, pmc.WorkingSetSize / (1024 * 1024)) : 0;
         metrics.peakWorkingSetSizeMB = (pmc.PeakWorkingSetSize > 0) ? std::max<size_t>(1, pmc.PeakWorkingSetSize / (1024 * 1024)) : 0;
+        metrics.privateBytesMB       = (pmc.PrivateUsage > 0) ? std::max<size_t>(1, pmc.PrivateUsage / (1024 * 1024)) : 0;
+        metrics.pageFaultCount       = pmc.PageFaultCount;
     }
-
-
-
 
     // ══════════════════════════════════════════════════════════════════
     //  2) CPU Kullanım Yüzdesi — GetProcessTimes (windows.h)
@@ -79,7 +78,7 @@ ProcessMetrics Profiler::sampleProcess(HANDLE hProcess) {
     // ══════════════════════════════════════════════════════════════════
     FILETIME ftCreation, ftExit, ftKernel, ftUser;
 
-    if (GetProcessTimes(hProcess, &ftCreation, &ftExit, &ftKernel, &ftUser)) {
+    if (GetProcessTimes(hEffective, &ftCreation, &ftExit, &ftKernel, &ftUser)) {
         // FILETIME → 64-bit tamsayıya dönüştürme yardımcısı
         auto toUInt64 = [](const FILETIME& ft) -> ULONGLONG {
             ULARGE_INTEGER ul;
@@ -116,11 +115,20 @@ ProcessMetrics Profiler::sampleProcess(HANDLE hProcess) {
     }
 
     // ══════════════════════════════════════════════════════════════════
-    //  3) Açık Handle Sayısı — GetProcessHandleCount (windows.h)
+    //  3) Açık Handle, GUI (GDI/USER) ve I/O Sayaçları
     // ══════════════════════════════════════════════════════════════════
     DWORD handleCount = 0;
     if (GetProcessHandleCount(hEffective, &handleCount)) {
         metrics.openHandleCount = handleCount;
+    }
+    metrics.gdiObjectCount  = GetGuiResources(hEffective, GR_GDIOBJECTS);
+    metrics.userObjectCount = GetGuiResources(hEffective, GR_USEROBJECTS);
+
+    IO_COUNTERS ioCounters;
+    ZeroMemory(&ioCounters, sizeof(ioCounters));
+    if (GetProcessIoCounters(hEffective, &ioCounters)) {
+        metrics.ioReadKB  = ioCounters.ReadTransferCount / 1024ULL;
+        metrics.ioWriteKB = ioCounters.WriteTransferCount / 1024ULL;
     }
 
     if (bNeedClose && hEffective != NULL && hEffective != INVALID_HANDLE_VALUE) {
@@ -149,6 +157,9 @@ ProcessMetrics Profiler::sampleProcess(HANDLE hProcess) {
                 do {
                     if (te32.th32OwnerProcessID == targetPID) {
                         ++threadCount;
+                        if (metrics.threadIds.size() < 6) {
+                            metrics.threadIds.push_back(te32.th32ThreadID);
+                        }
                     }
                 } while (Thread32Next(hSnapshot, &te32));
             }

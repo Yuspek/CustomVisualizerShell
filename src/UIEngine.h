@@ -25,8 +25,10 @@ struct DashboardState {
     ProcessMetrics metrics;            ///< 3. Üye'den gelen canlı RAM, CPU, Handle ve Thread verileri
     SandboxConfig sandboxConfig;       ///< 2. Üye'den gelen RAM/CPU limit ayarları
     bool sandboxEnabled = false;       ///< Sandbox modu açık mı?
+    size_t activeJobCount = 0;         ///< JobManager'da aktif olan Job Object sayısı
     DWORD activePID = 0;               ///< Çalışmakta olan aktif sürecin PID'si
-    std::string processName;           ///< Çalıştırılan uygulamanın adı (örn. ping.exe, cmd.exe)
+    std::string processName;           ///< Çalıştırılan uygulamanın adı (örn. stress, ping.exe)
+    bool isAttached = false;           ///< 'attach' komutuyla harici bir Windows sürecine bağlı mı?
 };
 
 /**
@@ -115,6 +117,12 @@ public:
     void updateDashboard(const DashboardState& state);
 
     /**
+     * @brief Terminalden değişen Sandbox ayarlarını GUI slider ve toggle butonuna senkronize eder.
+     *        Mevcut canlı metrikleri ve aktif PID'yi sıfırlamaz.
+     */
+    void syncSandboxState(const SandboxConfig& cfg, bool enabled, size_t activeJobs = 0);
+
+    /**
      * @brief GUI penceresinin açık ve çalışır durumda olup olmadığını sorgular.
      */
     bool isWindowOpen() const;
@@ -140,9 +148,14 @@ public:
     void setSandboxUpdateCallback(SandboxUpdateCallback callback);
 
     /**
-     * @brief Aktif çalışmakta olan alt süreci canlı profilleme için bildirim metodu.
+     * @brief Aktif çalışmakta olan alt süreci veya harici Windows sürecini canlı profilleme için ayarlar.
      */
-    void setActiveProcess(HANDLE hProcess, DWORD pid, const std::string& name);
+    void setActiveProcess(HANDLE hProcess, DWORD pid, const std::string& name, bool isAttached = false);
+
+    /**
+     * @brief Canlı izlenen süreçten ayrılır (detach) ve göstergeleri bekleme durumuna döndürür.
+     */
+    void detachActiveProcess();
 
     // Gömülü Terminal (Left Pane) Komut ve Metin Yönetimi
     using CommandHandler = std::function<void(const std::string&)>;
@@ -150,7 +163,7 @@ public:
     void setCommandHandler(CommandHandler handler);
     void setInterruptHandler(InterruptHandler handler);
     void printTerminalText(const std::string& text);
-    void clearTerminal();
+    void clearTerminal(bool showPrompt = false);
     void printPrompt();
 
     // ── Renk Körlüğü Erişilebilirlik Temaları ──
@@ -188,6 +201,7 @@ private:
     void onPaint(HWND hWnd);
     void onDrawItem(LPDRAWITEMSTRUCT pDIS);
     void replaceCurrentInput(const std::string& input);
+    void flushTerminalQueue();
     void updateLayout(int clientWidth, int clientHeight);
     void handleTabCompletion();
     void resetTabCompletion();
@@ -198,10 +212,24 @@ private:
 
 private:
     HWND m_hWnd = NULL;                          ///< Win32 GUI Pencere Handle'ı
+    DWORD m_guiThreadId = 0;                     ///< GUI mesaj döngüsü thread ID'si
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_windowReady{false};
     std::thread m_guiThread;
     std::mutex m_stateMutex;
+
+    // Arka plan komut yürütme thread'i (güvenli kapatma için detach yerine join edilir)
+    std::mutex m_cmdThreadMutex;
+    std::thread m_cmdThread;
+    std::atomic<bool> m_commandRunning{false};
+
+    // Thread-güvenli terminal metin kuyruğu (cross-thread SendMessage deadlock önleme)
+    struct TermOp {
+        bool clear = false;
+        std::string text;
+    };
+    std::mutex m_termQueueMutex;
+    std::deque<TermOp> m_termQueue;
 
     DashboardState m_state;
     static constexpr size_t MAX_HISTORY_POINTS = 60;
@@ -256,6 +284,20 @@ private:
     // Canlı profilleme için aktif süreç ve Profiler
     HANDLE m_hActiveProcess = NULL;
     OSVisualizer::Profiler m_internalProfiler;
+
+    // Boşta iken (Idle) SpecTer.exe'nin kendi canlı kernel verilerini göstermek için
+    OSVisualizer::Profiler m_selfProfiler;
+    OSVisualizer::ProcessMetrics m_selfMetrics;
+    ULONGLONG m_lastSelfSampleTick = 0;
+
+    // İnteraktif (Tıklanabilir / Açılır-Kapanır) Kernel Handle Tree durumu
+    struct TreeHitbox {
+        RECT rc;
+        int nodeIndex;
+    };
+    bool m_treeExpanded[5] = { true, false, true, false, false }; // 0:Threads, 1:Handles, 2:Memory, 3:I/O, 4:Job
+    std::vector<TreeHitbox> m_treeHitboxes;
+    int m_hoveredTreeNode = -1;
 };
 
 } // namespace SpecTer

@@ -4,20 +4,28 @@
 #include <windows.h>
 #include <psapi.h>
 #include <tlhelp32.h>
+#include <vector>
 #include "ShellCore.h"
 
 namespace OSVisualizer {
 
 /**
  * @struct ProcessMetrics
- * @brief 3. Üye Sorumluluğu: Anlık CPU, RAM ve Handle sayımlarını tutan metrik yapısı.
+ * @brief 3. Üye Sorumluluğu: Anlık CPU, RAM, Thread ve Handle sayımlarını tutan metrik yapısı.
  */
 struct ProcessMetrics {
     size_t workingSetSizeMB = 0;
     size_t peakWorkingSetSizeMB = 0;
+    size_t privateBytesMB = 0;
     double cpuUsagePercent = 0.0;
     DWORD openHandleCount = 0;
+    DWORD gdiObjectCount = 0;      ///< GetGuiResources(GR_GDIOBJECTS)
+    DWORD userObjectCount = 0;     ///< GetGuiResources(GR_USEROBJECTS)
+    DWORD pageFaultCount = 0;      ///< PSAPI PageFaultCount
+    ULONGLONG ioReadKB = 0;        ///< GetProcessIoCounters ReadTransferCount (KB)
+    ULONGLONG ioWriteKB = 0;       ///< GetProcessIoCounters WriteTransferCount (KB)
     DWORD threadCount = 0;
+    std::vector<DWORD> threadIds;  ///< Toolhelp32Snapshot ile alınan canlı Thread ID (TID) listesi
 };
 
 /**

@@ -176,7 +176,8 @@ bool ShellCore::executeBuiltIn(const std::vector<std::string>& args) {
     }
 
     if (cmd == "ps" || cmd == "procs" || cmd == "processes") {
-        printProcessList();
+        std::string filter = (args.size() > 1) ? args[1] : "";
+        printProcessList(filter);
         return true;
     }
 
@@ -191,6 +192,22 @@ bool ShellCore::executeBuiltIn(const std::vector<std::string>& args) {
                 std::cerr << "[kill HATA]: Geçersiz PID sayısı: " << args[1] << "\n";
             }
         }
+        return true;
+    }
+
+    if (cmd == "attach") {
+        if (args.size() < 2) {
+            std::cerr << "[attach HATA]: Hedef PID veya süreç adı belirtilmedi.\n";
+            std::cerr << "  Kullanım: attach <PID>  veya  attach <süreç_adı>  veya  attach self\n";
+            std::cerr << "  Örnek   : attach notepad  |  attach 1234  |  ps notepad\n";
+        } else {
+            attachToProcess(args[1]);
+        }
+        return true;
+    }
+
+    if (cmd == "detach") {
+        detachFromProcess();
         return true;
     }
 
@@ -658,6 +675,10 @@ ProcessInfo ShellCore::launchProcess(const std::string& commandLine, bool startS
     info.hThread = pi.hThread;
     info.dwProcessId = pi.dwProcessId;
     info.dwThreadId = pi.dwThreadId;
+    {
+        auto parsed = parseCommand(commandLine);
+        info.processName = parsed.empty() ? "process" : parsed[0];
+    }
 
     // JobManager & Profiler Hook tetikleme
     if (m_onProcessCreated) {
@@ -707,6 +728,15 @@ void ShellCore::setJobCommandHook(JobCommandCallback callback) {
     m_onJobCommand = callback;
 }
 
+void ShellCore::setAttachProcessHook(AttachProcessCallback attachCb, DetachProcessCallback detachCb) {
+    m_onAttachProcess = attachCb;
+    m_onDetachProcess = detachCb;
+}
+
+void ShellCore::setReportExtraProvider(ReportExtraProvider provider) {
+    m_reportExtraProvider = provider;
+}
+
 void ShellCore::setStartSuspended(bool suspended) {
     m_startSuspended = suspended;
 }
@@ -747,12 +777,14 @@ void ShellCore::printHelp() const {
     std::cout << "    exit / quit      : Terminalden çıkış yapar.\n\n";
     std::cout << "  Sistem & Süreç Yönetim Komutları:\n";
     std::cout << "    sysinfo          : Sistem RAM, CPU çekirdek ve donanım özetini gösterir.\n";
-    std::cout << "    ps / procs       : Çalışmakta olan süreçleri ve PID'leri listeler.\n";
+    std::cout << "    ps [filtre]      : Çalışmakta olan süreçleri ve PID'leri listeler (örn: ps notepad).\n";
+    std::cout << "    attach <PID|ad>  : Çalışan herhangi bir Windows sürecini canlı dashboard'a bağlar.\n";
+    std::cout << "    detach           : Canlı izlenen süreçten ayrılır.\n";
     std::cout << "    kill <PID>       : PID belirtilen süreci sonlandırır.\n";
     std::cout << "    time <komut>     : Komutun çalışma süresini milisaniye cinsinden ölçer.\n";
     std::cout << "    history          : Komut geçmişini listeler.\n";
-    std::cout << "    report / export  : Oturum denetim ve sistem özet raporunu dışa aktarır (örn: report veya report log.txt).\n";
-    std::cout << "    [TAB] Tuşu       : Komut ve dosya adlarını otomatik tamamlama.\n\n";
+    std::cout << "    report / export  : Oturum denetim, sandbox ve sistem özet raporunu dışa aktarır.\n";
+    std::cout << "    [TAB] Tuşu       : Komut, parametre ve dosya adlarını otomatik tamamlama.\n\n";
     std::cout << "  Dosya Sistemi Komutları (Win32 API ile):\n";
     std::cout << "    dir / ls         : Klasör içeriğini listeler.\n";
     std::cout << "    mkdir / md <ad>  : Yeni klasör oluşturur.\n";
@@ -768,10 +800,11 @@ void ShellCore::printHelp() const {
     std::cout << "    sandbox set ram <MB> : RAM limitini ayarlar.\n";
     std::cout << "    sandbox set cpu <%>  : CPU limitini ayarlar.\n";
     std::cout << "    sandbox status       : Sandbox durumunu gösterir.\n\n";
-    std::cout << "  Canlı Telemetri & Sunum Testi:\n";
+    std::cout << "  Canlı Telemetri, Erişilebilirlik & Sunum Testi:\n";
     std::cout << "    stress               : Grafiği izlemek için 250 MB RAM + %75 CPU yükü başlatır (20 sn).\n";
     std::cout << "    stress <MB> <sn> <%> : Özel RAM, süre ve CPU yükü ile test başlatır (örn: stress 300 15 90).\n";
-    std::cout << "    test                 : 32 maddelik sistem doğrulama test paketini çalıştırır.\n\n";
+    std::cout << "    tema [normal|protan|deutan|tritan] : Renk körlüğü erişilebilirlik temasını değiştirir.\n";
+    std::cout << "    test                 : Entegre sistem doğrulama otomasyon test paketini çalıştırır.\n\n";
     std::cout << "  Harici Komutlar (External Process):\n";
     std::cout << "    ping, ipconfig, stress gibi uygulamaları\n";
     std::cout << "    CreateProcessA ile alt süreç olarak çalıştırır.\n\n";
@@ -782,7 +815,9 @@ void ShellCore::printHelp() const {
     std::cout << "    [3] Profiler    : Canlı CPU/RAM & Handle Analizi (Aktif)\n";
     std::cout << "    [4] UIEngine    : GUI Dashboard & Gömülü Terminal (Aktif)\n\n";
     std::cout << "  Terminal Kısayolları:\n";
+    std::cout << "    TAB              : Komut, parametre veya dosya adını otomatik tamamlar.\n";
     std::cout << "    ↑ / ↓            : Komut geçmişinde gezinir.\n";
+    std::cout << "    F2 / Ctrl+T      : Renk körlüğü erişilebilirlik temaları arasında geçiş yapar.\n";
     std::cout << "    Ctrl+C           : Çalışan harici süreci sonlandırır (seçim varsa kopyalar).\n";
     std::cout << "    Ctrl+L           : Ekranı temizler.\n";
     std::cout << "=======================================================================\n\n";
@@ -854,7 +889,7 @@ void ShellCore::printSysInfo() const {
     std::cout << "  +--------------------------------------------------+\n\n";
 }
 
-void ShellCore::printProcessList() const {
+void ShellCore::printProcessList(const std::string& filter) const {
     HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (hSnapshot == INVALID_HANDLE_VALUE) {
         std::cerr << "[ps HATA]: Sistem süreç görüntüsü alınamadı.\n";
@@ -871,20 +906,41 @@ void ShellCore::printProcessList() const {
         return;
     }
 
+    std::string filterLow = filter;
+    std::transform(filterLow.begin(), filterLow.end(), filterLow.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
     std::cout << "\n  +-----------------------------------------------------------------+\n";
     std::cout << "  |   PID    |  THREAD  |  SÜREÇ ADI                                |\n";
     std::cout << "  +-----------------------------------------------------------------+\n";
 
     int count = 0;
+    int totalMatched = 0;
     do {
-        std::cout << "  | " << std::setw(8) << pe32.th32ProcessID 
-                  << " | " << std::setw(8) << pe32.cntThreads 
-                  << " | " << pe32.szExeFile << "\n";
-        count++;
-    } while (Process32Next(hSnapshot, &pe32) && count < 35);
+        std::string exeName = pe32.szExeFile;
+        if (!filterLow.empty()) {
+            std::string exeLow = exeName;
+            std::transform(exeLow.begin(), exeLow.end(), exeLow.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (exeLow.find(filterLow) == std::string::npos) {
+                continue;
+            }
+        }
+        totalMatched++;
+        if (count < 35) {
+            std::cout << "  | " << std::setw(8) << pe32.th32ProcessID
+                      << " | " << std::setw(8) << pe32.cntThreads
+                      << " | " << exeName << "\n";
+            count++;
+        }
+    } while (Process32Next(hSnapshot, &pe32));
 
     std::cout << "  +-----------------------------------------------------------------+\n";
-    std::cout << "  | Toplam Listelenen Süreç: " << count << "\n";
+    std::cout << "  | Listelenen Süreç: " << count;
+    if (totalMatched > count) {
+        std::cout << " / Toplam: " << totalMatched << " (Filtre için: ps <isim>)";
+    }
+    std::cout << "\n";
     std::cout << "  +-----------------------------------------------------------------+\n\n";
 
     CloseHandle(hSnapshot);
@@ -907,6 +963,112 @@ void ShellCore::killProcessByPID(DWORD pid) const {
     }
 
     CloseHandle(hProcess);
+}
+
+void ShellCore::attachToProcess(const std::string& target) const {
+    DWORD targetPid = 0;
+    std::string resolvedName;
+
+    std::string lowTarget = target;
+    std::transform(lowTarget.begin(), lowTarget.end(), lowTarget.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    bool isNumeric = !target.empty() && std::all_of(target.begin(), target.end(),
+                                                    [](unsigned char c) { return std::isdigit(c) != 0; });
+
+    if (lowTarget == "self" || lowTarget == "specter") {
+        targetPid = GetCurrentProcessId();
+        resolvedName = "SpecTer.exe";
+    } else if (isNumeric) {
+        try {
+            targetPid = static_cast<DWORD>(std::stoul(target));
+        } catch (...) {
+            std::cerr << "[attach HATA]: Geçersiz PID: " << target << "\n";
+            return;
+        }
+    }
+
+    // Süreç adını çöz (PID verildiyse adını bul, isim verildiyse ilk eşleşen PID'yi bul)
+    HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hSnapshot != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32 pe32;
+        ZeroMemory(&pe32, sizeof(pe32));
+        pe32.dwSize = sizeof(PROCESSENTRY32);
+        if (Process32First(hSnapshot, &pe32)) {
+            do {
+                if (targetPid != 0) {
+                    if (pe32.th32ProcessID == targetPid) {
+                        resolvedName = pe32.szExeFile;
+                        break;
+                    }
+                } else {
+                    std::string exeLow = pe32.szExeFile;
+                    std::transform(exeLow.begin(), exeLow.end(), exeLow.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    if (exeLow.find(lowTarget) != std::string::npos) {
+                        targetPid = pe32.th32ProcessID;
+                        resolvedName = pe32.szExeFile;
+                        break;
+                    }
+                }
+            } while (Process32Next(hSnapshot, &pe32));
+        }
+        CloseHandle(hSnapshot);
+    }
+
+    if (targetPid == 0) {
+        std::cerr << "[attach HATA]: '" << target << "' ile eşleşen çalışan süreç bulunamadı.\n";
+        std::cerr << "  İpucu: Çalışan süreçleri görmek için 'ps' veya 'ps <isim>' yazabilirsiniz.\n";
+        return;
+    }
+
+    HANDLE hProcess = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE, FALSE, targetPid);
+    if (hProcess == NULL) {
+        // Korumalı süreçler için sınırlı sorgu yetkisi ile tekrar dene
+        hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, targetPid);
+    }
+    if (hProcess == NULL) {
+        DWORD err = GetLastError();
+        std::cerr << "[attach HATA]: PID " << targetPid << " açılamadı! (Hata Kodu: " << err
+                  << " — Yönetici yetkisi gerekebilir veya süreç kapandı)\n";
+        return;
+    }
+
+    if (resolvedName.empty()) {
+        char imgPath[MAX_PATH] = { 0 };
+        DWORD imgLen = MAX_PATH;
+        if (QueryFullProcessImageNameA(hProcess, 0, imgPath, &imgLen)) {
+            std::string full(imgPath);
+            size_t slash = full.find_last_of("\\/");
+            resolvedName = (slash != std::string::npos) ? full.substr(slash + 1) : full;
+        } else {
+            resolvedName = "PID_" + std::to_string(targetPid);
+        }
+    }
+
+    if (m_onAttachProcess) {
+        m_onAttachProcess(hProcess, targetPid, resolvedName);
+    }
+
+    CloseHandle(hProcess);
+    writeAuditLog("ATTACH PROCESS: " + resolvedName + " (PID: " + std::to_string(targetPid) + ")");
+
+    std::cout << "\n  +----------------------------------------------------------+\n";
+    std::cout << "  |          🔗 CANLI SÜREÇ BAĞLANTISI (ATTACHED)            |\n";
+    std::cout << "  +----------------------------------------------------------+\n";
+    std::cout << "  |  Süreç Adı : " << resolvedName << "\n";
+    std::cout << "  |  PID       : " << targetPid << "\n";
+    std::cout << "  |  Durum     : Sağ panelde canlı CPU/RAM/Handle izleniyor.\n";
+    std::cout << "  |  Ayrılma   : İzlemeyi durdurmak için 'detach' yazın.\n";
+    std::cout << "  +----------------------------------------------------------+\n\n";
+}
+
+void ShellCore::detachFromProcess() const {
+    if (m_onDetachProcess) {
+        m_onDetachProcess();
+    }
+    writeAuditLog("DETACH PROCESS");
+    std::cout << "\n  [SpecTer] Canlı süreç bağlantısı sonlandırıldı (Detached).\n\n";
 }
 
 void ShellCore::printHistory() const {
@@ -968,7 +1130,17 @@ bool ShellCore::exportReport(const std::string& filename) const {
     ofs << "Sistem Bellek Yükü : %" << memStatus.dwMemoryLoad << "\n\n";
 
     ofs << "--------------------------------------------------------------------------------\n";
-    ofs << "2. OTURUM KOMUT GEÇMİŞİ (" << m_history.size() << " Komut Kaydedildi)\n";
+    ofs << "2. SANDBOX & GÜVENLİK YAPILANDIRMASI (JobManager)\n";
+    ofs << "--------------------------------------------------------------------------------\n";
+    if (m_reportExtraProvider) {
+        ofs << m_reportExtraProvider();
+    } else {
+        ofs << "Sandbox Modu       : " << (m_startSuspended.load() ? "AKTİF (CREATE_SUSPENDED + Job Object)" : "KAPALI") << "\n";
+    }
+    ofs << "\n";
+
+    ofs << "--------------------------------------------------------------------------------\n";
+    ofs << "3. OTURUM KOMUT GEÇMİŞİ (" << m_history.size() << " Komut Kaydedildi)\n";
     ofs << "--------------------------------------------------------------------------------\n";
     if (m_history.empty()) {
         ofs << "  (Bu oturumda henüz komut çalıştırılmadı)\n";
@@ -1014,6 +1186,17 @@ static std::string OemToUtf8(const std::string& oemStr) {
     std::string utf8Str(ulen, '\0');
     WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), wlen, &utf8Str[0], ulen, NULL, NULL);
     return utf8Str;
+}
+
+std::string ShellCore::normalizeOutputToUtf8(const std::string& rawStr) {
+    if (rawStr.empty()) return "";
+    // Önce verinin zaten geçerli UTF-8 olup olmadığını kontrol et (örn. stress, test, modern UTF-8 araçlar)
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, rawStr.c_str(), static_cast<int>(rawStr.length()), NULL, 0);
+    if (wlen > 0) {
+        return rawStr;
+    }
+    // Geçerli UTF-8 değilse Windows OEM kod sayfasından (CP857/CP437) UTF-8'e çevir (ping, ipconfig vb.)
+    return OemToUtf8(rawStr);
 }
 
 void ShellCore::executeLineStream(const std::string& inputLine, OutputCallback outputCb) {
@@ -1156,6 +1339,7 @@ void ShellCore::executeLineStream(const std::string& inputLine, OutputCallback o
     info.hThread = pi.hThread;
     info.dwProcessId = pi.dwProcessId;
     info.dwThreadId = pi.dwThreadId;
+    info.processName = args[0];
 
     if (m_onProcessCreated) {
         m_onProcessCreated(info);
@@ -1165,7 +1349,7 @@ void ShellCore::executeLineStream(const std::string& inputLine, OutputCallback o
         ResumeThread(pi.hThread);
     }
 
-    // Canlı Çıktı Okuma Döngüsü (Real-time Pipe Streaming + OEM to UTF-8 Türkçe karakter dönüşümü)
+    // Canlı Çıktı Okuma Döngüsü (Real-time Pipe Streaming + Akıllı UTF-8 / OEM Türkçe dönüşümü)
     // Pipe'ta bekleyen tüm veriyi bloklamadan okur (PeekNamedPipe ile).
     auto drainPipe = [&outputCb](HANDLE hPipe, const char* prefix) {
         char buf[4096];
@@ -1175,7 +1359,7 @@ void ShellCore::executeLineStream(const std::string& inputLine, OutputCallback o
             DWORD dwRead = 0;
             DWORD toRead = (dwAvail < sizeof(buf)) ? dwAvail : static_cast<DWORD>(sizeof(buf));
             if (!ReadFile(hPipe, buf, toRead, &dwRead, NULL) || dwRead == 0) break;
-            outputCb(std::string(prefix) + OemToUtf8(std::string(buf, dwRead)));
+            outputCb(std::string(prefix) + ShellCore::normalizeOutputToUtf8(std::string(buf, dwRead)));
         }
     };
 

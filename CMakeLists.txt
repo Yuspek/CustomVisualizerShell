@@ -17,6 +17,7 @@ set(SOURCES
     src/Profiler.cpp
     src/UIEngine.cpp
     src/TestSuite.cpp
+    src/SpecTer.rc
 )
 
 # Headers list (for IDE grouping)
@@ -51,6 +52,7 @@ if(WIN32)
         psapi
         advapi32
         shell32
+        dwmapi
     )
 endif()
 

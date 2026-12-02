@@ -1,5 +1,7 @@
 #include "TestSuite.h"
 #include <iostream>
+#include <fstream>
+#include <sstream>
 #include <cassert>
 #include <string>
 #include <vector>
@@ -68,13 +70,67 @@ static void testShellCore() {
     });
     TEST_ASSERT(sysinfoReceived == true, "ShellCore 'sysinfo' komutu sistem özetini döndürmeli");
 
-    // Test: report / export komutu
+    // Test: Komut ayrıştırıcı (tırnak ve boşluk desteği)
+    auto parsed = ShellCore::parseCommand("copy \"dosya adi.txt\" hedef.txt");
+    TEST_ASSERT(parsed.size() == 3 && parsed[1] == "dosya adi.txt", "ShellCore parseCommand tırnaklı argümanları doğru ayırmalı");
+
+    // Test: Akıllı UTF-8 koruma (Türkçe karakterler ve emojiler bozulmamalı)
+    const std::string utf8Sample = "Türkçe Çıktı: ŞĞÜİÖÇ 🚀";
+    TEST_ASSERT(ShellCore::normalizeOutputToUtf8(utf8Sample) == utf8Sample,
+                "ShellCore normalizeOutputToUtf8 geçerli UTF-8 Türkçe çıktıyı bozmamalı");
+
+    // Test: report / export komutu (Sandbox sağlayıcısı ile)
+    shell.setReportExtraProvider([]() {
+        return std::string("Sandbox Modu       : AKTİF (Win32 Job Objects)\nRAM Limiti         : 512 MB\n");
+    });
     const std::string testReportFile = "test_specter_report.txt";
     bool reportOk = shell.exportReport(testReportFile);
     TEST_ASSERT(reportOk == true, "ShellCore 'report' fonksiyonu rapor dosyasını başarıyla oluşturmalı");
     DWORD fileAttr = GetFileAttributesA(testReportFile.c_str());
     TEST_ASSERT(fileAttr != INVALID_FILE_ATTRIBUTES, "Oluşturulan rapor dosyası diskte doğrulanmalı");
+    {
+        std::ifstream ifs(testReportFile);
+        std::stringstream rss;
+        rss << ifs.rdbuf();
+        std::string reportContent = rss.str();
+        TEST_ASSERT(reportContent.find("SANDBOX") != std::string::npos && reportContent.find("512 MB") != std::string::npos,
+                    "Oluşturulan rapor dosyası Sandbox yapılandırma bilgilerini içermeli");
+    }
     DeleteFileA(testReportFile.c_str());
+
+    // Test: attach self / detach canlı süreç bağlama mekanizması
+    DWORD attachedPid = 0;
+    std::string attachedName;
+    bool detachedCalled = false;
+    shell.setAttachProcessHook(
+        [&attachedPid, &attachedName](HANDLE hProc, DWORD pid, const std::string& name) {
+            if (hProc != NULL) {
+                attachedPid = pid;
+                attachedName = name;
+            }
+        },
+        [&detachedCalled]() {
+            detachedCalled = true;
+        }
+    );
+
+    bool attachMsgReceived = false;
+    shell.executeLineStream("attach self", [&attachMsgReceived](const std::string& out) {
+        if (out.find("ATTACHED") != std::string::npos) {
+            attachMsgReceived = true;
+        }
+    });
+    TEST_ASSERT(attachMsgReceived == true && attachedPid == GetCurrentProcessId(),
+                "ShellCore 'attach self' komutu mevcut sürece başarıyla bağlanmalı");
+
+    bool detachMsgReceived = false;
+    shell.executeLineStream("detach", [&detachMsgReceived](const std::string& out) {
+        if (out.find("Detached") != std::string::npos) {
+            detachMsgReceived = true;
+        }
+    });
+    TEST_ASSERT(detachMsgReceived == true && detachedCalled == true,
+                "ShellCore 'detach' komutu canlı süreç bağlantısını sonlandırmalı");
 
     bool exitReceived = false;
     shell.executeLineStream("exit", [&exitReceived](const std::string& out) {
@@ -143,6 +199,7 @@ static void testProfiler() {
     TEST_ASSERT(m1.workingSetSizeMB > 0, "Mevcut sürecin RAM kullanımı (Working Set) > 0 MB olmalı");
     TEST_ASSERT(m1.openHandleCount > 0, "Mevcut sürecin açık handle sayısı > 0 olmalı");
     TEST_ASSERT(m1.threadCount >= 1, "Mevcut sürecin thread sayısı >= 1 olmalı");
+    TEST_ASSERT(!m1.threadIds.empty(), "Mevcut sürecin canlı Thread ID (TID) listesi dolu olmalı");
     TEST_ASSERT(m1.cpuUsagePercent >= 0.0, "CPU kullanım yüzdesi negatif olamaz");
 
     // Test 2: İkinci örnekleme ve delta hesabı
@@ -197,7 +254,21 @@ static void testUIEngine() {
     TEST_ASSERT(ui.isWindowOpen() == true, "UIEngine dinamik boyutlandırma ve oran koruma başarıyla uygulanmalı");
     TEST_ASSERT(ui.getScale() > 0.0, "UIEngine ölçekleme faktörü pozitif ve geçerli olmalı");
 
-    // Test 7: Pencerenin kapatılması ve kaynak temizliği
+    // Test 7: Sandbox senkronizasyonu, attach/detach ve erişilebilirlik tema geçişi
+    OSVisualizer::SandboxConfig syncCfg;
+    syncCfg.maxMemoryMB = 768;
+    syncCfg.maxCpuPercent = 40;
+    ui.syncSandboxState(syncCfg, true, 1);
+    ui.setActiveProcess(GetCurrentProcess(), GetCurrentProcessId(), "SpecTer.exe", true);
+    Sleep(50);
+    ui.detachActiveProcess();
+    TEST_ASSERT(ui.isWindowOpen() == true, "UIEngine canlı süreç bağlama (attach) ve ayırma (detach) hatasız çalışmalı");
+    ui.setTheme(SpecTer::ColorBlindTheme::Deuteranopia);
+    TEST_ASSERT(ui.getTheme() == SpecTer::ColorBlindTheme::Deuteranopia, "UIEngine erişilebilirlik temasını değiştirebilmeli");
+    ui.setTheme(SpecTer::ColorBlindTheme::Normal);
+    TEST_ASSERT(ui.getTheme() == SpecTer::ColorBlindTheme::Normal, "UIEngine varsayılan temaya dönebilmeli");
+
+    // Test 8: Pencerenin kapatılması ve kaynak temizliği
     ui.closeDashboard();
     TEST_ASSERT(ui.isWindowOpen() == false, "UIEngine penceresi kapatıldıktan sonra kapalı görünmeli");
 }

@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <iostream>
 #include <iomanip>
+#include <sstream>
 #include <chrono>
 #include <thread>
 #include <string>
@@ -178,9 +179,10 @@ int WINAPI WinMain(HINSTANCE /*hInstance*/, HINSTANCE /*hPrevInstance*/, LPSTR /
 
             // 3. Üye: Profiler Canlı Süreç Metrikleri
             OSVisualizer::ProcessMetrics metrics;
+            std::string displayName = procInfo.processName.empty() ? "Harici Süreç" : procInfo.processName;
             if (procInfo.hProcess != NULL) {
                 metrics = profiler.sampleProcess(procInfo.hProcess);
-                uiEngine.setActiveProcess(procInfo.hProcess, procInfo.dwProcessId, "Harici Süreç");
+                uiEngine.setActiveProcess(procInfo.hProcess, procInfo.dwProcessId, displayName);
             }
 
             // 4. Üye: Grafiksel GUI Dashboard Paneli Güncellemesi
@@ -188,8 +190,9 @@ int WINAPI WinMain(HINSTANCE /*hInstance*/, HINSTANCE /*hPrevInstance*/, LPSTR /
             state.metrics = metrics;
             state.sandboxConfig = jobManager.getConfig();
             state.sandboxEnabled = jobManager.isEnabled();
+            state.activeJobCount = jobManager.activeJobCount();
             state.activePID = procInfo.dwProcessId;
-            state.processName = procInfo.success ? "Active Process" : "None";
+            state.processName = procInfo.success ? displayName : "SpecTer Beklemede...";
             uiEngine.updateDashboard(state);
         });
 
@@ -198,19 +201,37 @@ int WINAPI WinMain(HINSTANCE /*hInstance*/, HINSTANCE /*hPrevInstance*/, LPSTR /
             bool handled = jobManager.handleCommand(args);
             shell.setStartSuspended(jobManager.isEnabled());
 
-            // GUI panel durumunu da güncelle
-            SpecTer::DashboardState state;
-            state.sandboxConfig = jobManager.getConfig();
-            state.sandboxEnabled = jobManager.isEnabled();
-            uiEngine.updateDashboard(state);
+            // GUI panelindeki slider ve toggle butonunu canlı metrikleri silmeden senkronize et
+            uiEngine.syncSandboxState(jobManager.getConfig(), jobManager.isEnabled(), jobManager.activeJobCount());
             return handled;
+        });
+
+        // Canlı Süreç Bağlama (attach <PID|isim> / detach): Harici Windows süreçlerini dashboard'a bağla
+        shell.setAttachProcessHook(
+            [&uiEngine](HANDLE hProcess, DWORD pid, const std::string& name) {
+                uiEngine.setActiveProcess(hProcess, pid, name, true);
+            },
+            [&uiEngine]() {
+                uiEngine.detachActiveProcess();
+            }
+        );
+
+        // Oturum raporuna (report / export) canlı Sandbox ve JobManager durumunu ekle
+        shell.setReportExtraProvider([&jobManager]() -> std::string {
+            auto cfg = jobManager.getConfig();
+            std::ostringstream oss;
+            oss << "Sandbox Modu       : " << (jobManager.isEnabled() ? "AKTİF (Win32 Job Objects)" : "KAPALI") << "\n";
+            oss << "RAM Limiti         : " << cfg.maxMemoryMB << " MB\n";
+            oss << "CPU Limiti         : %" << cfg.maxCpuPercent << "\n";
+            oss << "Aktif Job Sayısı   : " << jobManager.activeJobCount() << "\n";
+            return oss.str();
         });
 
         // Sol Panele gömülü Terminal'den gelen komutları ShellCore'a bağlama
         uiEngine.setCommandHandler([&shell, &uiEngine](const std::string& cmdLine) {
             shell.executeLineStream(cmdLine, [&uiEngine](const std::string& outputChunk) {
                 if (outputChunk == ShellCore::kClearMarker) {
-                    uiEngine.clearTerminal();
+                    uiEngine.clearTerminal(false);
                 } else if (outputChunk == ShellCore::kExitMarker) {
                     uiEngine.closeDashboard();
                 } else {
